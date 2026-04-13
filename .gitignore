@@ -1,0 +1,25 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.cache/
+
+# Virtual environments
+.venv
+
+# logs
+logs/
+*.log
+
+# csv
+*.csv
+!benchmark/prune/profiling_reports/**/*.csv
+
+# created by scripts/expert_activation_analysis.py
+expert_activation_heatmap.svg
+
+# created by evalscope
+outputs/

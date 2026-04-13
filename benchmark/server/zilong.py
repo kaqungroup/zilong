@@ -1,0 +1,214 @@
+import os
+import signal
+import time
+from datetime import datetime
+from pathlib import Path
+from subprocess import Popen
+
+import requests
+from .server_handler import ServerHandler
+from ..utils.port import kill_process_on_port
+
+model_list = {
+    "Qwen3-Next-80B-A3B-Instruct": {
+        "path": "/mnt/data/gguf/Qwen3-Next-80B-A3B-Instruct-Q8_0.gguf",
+    },
+    "GLM-4.5-Air": {
+        "path": "/mnt/data/gguf/GLM-4.5-Air-Q4_K_M.gguf",
+    },
+    "Qwen3-235B-A22B": {
+        "path": "/mnt/data/gguf/Qwen3-235B-A22B-Q4_K_M.gguf",
+    },
+}
+
+
+class ZilongServerHandler(ServerHandler):
+    def __init__(
+        self,
+        model_name: str,
+        log_dir: str = "./logs",
+        ctx_size: int = 4096,
+        args: list[str]| None = None,
+        model_prune_type: str | None = None,
+        model_prune_coverage: str | None = None,
+    ):
+        if model_name not in model_list:
+            raise ValueError(f"Model {model_name} not found in model_list")
+        self.model_name = model_name
+        self.model_info = model_list[model_name]
+        self.log_dir = log_dir
+        self.process = None
+        self.log_f = None
+        self.port = 8080
+        self.ctx_size = ctx_size
+        self.args = args if args is not None else []
+        self.model_prune_type = model_prune_type
+        self.model_prune_coverage = model_prune_coverage
+
+        # Statistics
+        self.success_count = 0
+        self.sum_predicted_n = 0
+        self.sum_predicted_ms = 0
+
+    def get_server_name(self) -> str:
+        return "zilong"
+
+    def _wait_for_ready(
+        self,
+        url: str = "http://127.0.0.1:8080/v1/models",
+        timeout_sec: int = 600,
+        interval_sec: float = 2.0,
+    ) -> bool:
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            if self.process is not None and self.process.poll() is not None:
+                print(f"Server process died with code {self.process.returncode}")
+                return False
+
+            try:
+                resp = requests.get(url, timeout=5)
+                if resp.status_code == 200:
+                    return True
+            except requests.RequestException:
+                pass
+
+            time.sleep(interval_sec)
+        return False
+
+    def start_server(self):
+        kill_process_on_port(self.port)
+        time.sleep(1)  # 等待端口释放
+
+        # Locate zilong binary
+        current_dir = Path(__file__).parent.resolve()
+        project_root = current_dir.parent.parent
+        server_bin = project_root / ".venv" / "bin" / "zilong"
+
+        if not server_bin.exists():
+            raise FileNotFoundError(f"zilong binary not found at {server_bin}")
+
+        model_path = self._resolve_model_path()
+        # fmt: off
+        cmd = [
+            str(server_bin),
+            "--model", model_path,
+            "--api-key", "sk-1234",
+            "--ctx-size", str(self.ctx_size),
+            "--seed", "0",
+            "--no-log-file",
+            "-np", "1",
+        ] + self.args
+        # fmt: on
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_name = self.model_name.replace("/", "_")
+        log_path = os.path.join(self.log_dir, f"zilong_{safe_name}_{ts}.log")
+
+        print("Starting zilong with command:")
+        print(" ".join(cmd))
+        print(f"\033[32mRedirecting logs to: {log_path}\033[0m")
+
+        os.makedirs(self.log_dir, exist_ok=True)
+        self.log_f = open(log_path, "a", buffering=1, encoding="utf-8")
+
+        self.process = Popen(
+            cmd,
+            stdout=self.log_f,
+            stderr=self.log_f,
+            text=True,
+            bufsize=1,
+            close_fds=True,
+            start_new_session=True,
+        )
+
+        ok = self._wait_for_ready(timeout_sec=600)
+
+        if ok:
+            print("zilong is up!")
+        else:
+            print("zilong failed to become healthy.")
+            self.stop_server()
+            raise RuntimeError(f"zilong failed to start for {self.model_name}")
+
+    def _resolve_model_path(self) -> str:
+        base_path = Path(self.model_info["path"])
+
+        if self.model_prune_type is None and self.model_prune_coverage is None:
+            return str(base_path)
+
+        if self.model_prune_type is None or self.model_prune_coverage is None:
+            raise ValueError(
+                "model_prune_type and model_prune_coverage must be provided together"
+            )
+
+        prune_type = str(self.model_prune_type).strip()
+        coverage = str(self.model_prune_coverage).strip()
+
+        pruned_name = (
+            f"{base_path.stem}-pruned_{prune_type}_cov{coverage}{base_path.suffix}"
+        )
+        pruned_path = base_path.with_name(pruned_name)
+
+        if not pruned_path.exists():
+            raise FileNotFoundError(f"Pruned model not found: {pruned_path}")
+
+        return str(pruned_path)
+
+    def stop_server(self):
+        if self.process and self.process.poll() is None:
+            pid = self.process.pid
+            print(f"Stopping zilong (PID: {pid})...")
+
+            try:
+                pgid = os.getpgid(pid)
+                print(f"Sending SIGINT to process group {pgid} (Ctrl+C)...")
+
+                try:
+                    os.killpg(pgid, signal.SIGINT)
+                except ProcessLookupError:
+                    print("Process group not found (already exited).")
+                except Exception as e:
+                    print(f"Failed to send SIGINT: {e}")
+
+            except Exception as e:
+                print(f"Error stopping server: {e}")
+
+        self.process = None
+
+        if self.log_f:
+            try:
+                self.log_f.close()
+            except Exception:
+                pass
+            self.log_f = None
+
+    def handle_result(self, data, duration=None):
+        """
+        Extract 'timings' from the response.
+        """
+        timings = data.get("timings")
+        if timings:
+            pred_n = int(timings.get("predicted_n", 0) or 0)
+            pred_ms = float(timings.get("predicted_ms", 0) or 0)
+
+            if pred_n > 0 and pred_ms > 0:
+                self.sum_predicted_n += pred_n
+                self.sum_predicted_ms += pred_ms
+                self.success_count += 1
+
+    def get_result(self) -> float:
+        """
+        Return aggregated tokens/sec based on server timings.
+        """
+        if self.sum_predicted_ms > 0:
+            return (self.sum_predicted_n / self.sum_predicted_ms) * 1000.0
+        return 0.0
+
+
+if __name__ == "__main__":
+    handler = ZilongServerHandler("GLM-4.5-Air")
+    try:
+        handler.start_server()
+        time.sleep(5)
+    finally:
+        handler.stop_server()

@@ -1,0 +1,40 @@
+[project]
+name = "zilong"
+version = "0.1.0"
+description = "zilong Environmental Management"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "gguf>=0.17.1",
+    "nvidia-ml-py>=13.580.65",
+]
+
+[dependency-groups]
+dev = [
+    "evalscope[sandbox]>=0.17.1",
+    "matplotlib>=3.10.5",
+    "modelscope>=1.29.2",
+    "numpy<2",
+    "openai>=1.99.9",
+    "pandas>=1.5.3",
+    "prettytable>=3.16.0",
+    "psutil>=7.1.3",
+    "pydantic>=2.11.7",
+    "rich>=14.1.0",
+]
+
+benchmark = [
+    {include-group = "dev"},
+    "ftllm",
+]
+
+all = [
+    {include-group = "benchmark"},
+]
+
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project.scripts]
+zilong = "zilong.cli:main"
