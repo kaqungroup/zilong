@@ -16,7 +16,6 @@ sudo apt install build-essential cmake ccache libcurl4-openssl-dev ninja-build
 ### Build
 
 ```
-git clone https://github.com/jklincn/zilong.git
 cd zilong
 
 # Build llama.cpp
